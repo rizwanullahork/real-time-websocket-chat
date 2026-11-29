@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-time WebSocket Chat</title>
+    <link rel="stylesheet" href="style.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <!-- Username Entry Screen -->
+    <div id="join-screen" class="screen active">
+        <div class="join-card">
+            <div class="join-header">
+                <h1>Real-Time Chat</h1>
+                <p>Enter a username to join the room</p>
+            </div>
+            <form id="join-form">
+                <input
+                    type="text"
+                    id="username-input"
+                    placeholder="Your username (max 24 chars)"
+                    maxlength="24"
+                    required
+                    autocomplete="off"
+                >
+                <p id="join-error" class="form-error" role="alert" hidden></p>
+                <button type="submit" id="join-button">Join Chat</button>
+            </form>
+            <p class="join-hint">Tip: Type <code>/help</code> in chat for bot commands.</p>
+        </div>
+    </div>
+
+    <!-- Main Chat Screen -->
+    <div id="chat-screen" class="screen">
+        <div class="chat-shell">
+            <!-- Header -->
+            <header class="chat-header">
+                <div class="header-left">
+                    <button
+                        type="button"
+                        id="toggle-users-btn"
+                        class="icon-btn mobile-only"
+                        aria-label="Toggle online users"
+                        title="Online users"
+                    >
+                        👥 <span id="mobile-user-count">0</span>
+                    </button>
+                    <div class="header-info">
+                        <h2>Chat Room</h2>
+                        <span id="connection-status" class="status disconnected">Disconnected</span>
+                    </div>
+                </div>
+                <div class="header-actions">
+                    <span class="user-badge">
+                        <span class="user-label">You:</span>
+                        <strong id="display-username"></strong>
+                    </span>
+                    <button
+                        type="button"
+                        id="theme-toggle-btn"
+                        class="icon-btn"
+                        aria-label="Toggle dark mode"
+                        title="Toggle theme"
+                    >
+                        🌙
+                    </button>
+                    <button type="button" id="leave-btn" class="secondary-btn">Leave</button>
+                </div>
+            </header>
+
+            <div class="chat-body">
+                <!-- Online Users Sidebar -->
+                <aside id="users-sidebar" class="users-sidebar" aria-label="Online users">
+                    <div class="sidebar-header">
+                        <span>Online Users</span>
+                        <span id="online-count" class="count-pill">0</span>
+                    </div>
+                    <ul id="users-list" class="users-list"></ul>
+                </aside>
+
+                <!-- Chat Panel -->
+                <div class="chat-main">
+                    <main id="chat-messages" class="chat-messages" aria-live="polite"></main>
+
+                    <div id="typing-indicator" class="typing-indicator" aria-live="polite"></div>
+
+                    <footer class="chat-input-area">
+                        <form id="message-form">
+                            <input
+                                type="text"
+                                id="message-input"
+                                placeholder="Type a message, @bot ..., or /help"
+                                maxlength="1000"
+                                autocomplete="off"
+                            >
+                            <span id="char-counter" class="char-counter">0/1000</span>
+                            <button type="submit" id="send-button" disabled>Send</button>
+                        </form>
+                    </footer>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="script.js"></script>
+</body>
+</html>
