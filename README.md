@@ -45,6 +45,19 @@ A real-time chat application built with **Node.js**, **Express**, and **`ws`** o
    ```
    Open multiple tabs or browsers to test multi-user real-time chat.
 
+## Deploying to Vercel
+
+Vercel Serverless Functions cannot host a persistent `ws` WebSocket server, so when deployed on Vercel the app automatically runs in **Pusher Channels + Vercel Serverless API** mode (`/api/*` + `public/`).
+
+1. Create a free app on [Pusher Channels](https://pusher.com/channels) and copy your **App ID**, **Key**, **Secret**, and **Cluster**.
+2. Push this repository to GitHub and import it into [Vercel](https://vercel.com/).
+3. In your Vercel project **Settings → Environment Variables**, add:
+   - `PUSHER_APP_ID`
+   - `PUSHER_KEY`
+   - `PUSHER_SECRET`
+   - `PUSHER_CLUSTER`
+4. Deploy! Vercel serves `public/` statically and runs `/api/config`, `/api/pusher-auth`, `/api/message`, `/api/typing`, and `/api/health` (also rewritten to `/health`).
+
 ## Running Tests
 
 ```bash
@@ -53,9 +66,19 @@ npm test
 
 ## Project Structure
 
-- `server.js` — Express HTTP server, static hosting, WebSocket server, validation, history, and heartbeat
+- `server.js` — Local Express HTTP + WebSocket (`ws`) server
+- `lib/chat-core.js` — Shared validation, constants, and ServerBot command/reply logic
+- `lib/pusher-client.js` — Shared Pusher SDK configuration and request helpers for Vercel
+- `api/config.js` — Returns client transport configuration (`pusher` vs `ws`)
+- `api/pusher-auth.js` — Presence channel authorization (`presence-chat`)
+- `api/message.js` — Message validation, slash commands, and Pusher broadcasts
+- `api/typing.js` — Typing indicator broadcasts via Pusher
+- `api/health.js` — Serverless health check (`/health`)
+- `vercel.json` — Vercel rewrite configuration
+- `.env.example` — Template for required Pusher environment variables
 - `public/index.html` — Application layout (join screen, users sidebar, chat view)
 - `public/style.css` — Responsive styles with light/dark theme support
-- `public/script.js` — WebSocket client, reconnection, typing indicators, and XSS-safe DOM rendering
-- `test/server.test.js` — Integration tests for HTTP routes and WebSocket flows
+- `public/script.js` — Unified WebSocket (local) and Pusher (Vercel) chat client
+- `test/server.test.js` — Integration tests for local HTTP routes and WebSocket flows
+- `test/vercel-api.test.js` — Unit tests for shared chat core and Vercel API handlers
 - `package.json` — Dependencies and npm scripts

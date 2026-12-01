@@ -27,7 +27,14 @@ const BASE_RECONNECT_MS = 2000;
 const MAX_RECONNECT_MS = 15000;
 
 // State
+let transportMode = null; // 'ws' | 'pusher'
 let ws = null;
+let pusherClient = null;
+let pusherChannel = null;
+let pusherChannelName = 'presence-chat';
+let pusherSocketId = null;
+let isTransportConnected = false;
+
 let currentUsername = '';
 let currentClientId = null;
 let isJoined = false;
@@ -37,6 +44,7 @@ let reconnectAttempts = 0;
 let hasShownDisconnectNotice = false;
 let typingTimeout = null;
 let isCurrentlyTyping = false;
+let onlineUsers = [];
 
 const renderedMessageIds = new Set();
 const typingUsers = new Map();
@@ -72,7 +80,7 @@ chatMessages.addEventListener('click', () => {
 });
 
 // --- Join Screen ---
-joinForm.addEventListener('submit', (e) => {
+joinForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const username = usernameInput.value.trim();
 
@@ -87,28 +95,28 @@ joinForm.addEventListener('submit', (e) => {
     joinButton.disabled = true;
     joinButton.textContent = 'Joining...';
 
-    connectWebSocket();
+    await connectToChat();
 });
 
 leaveBtn.addEventListener('click', () => {
     manualDisconnect = true;
     clearReconnectTimer();
     stopTyping();
-
-    if (ws) {
-        ws.close();
-        ws = null;
-    }
+    disconnectTransport();
 
     isJoined = false;
+    isTransportConnected = false;
     currentClientId = null;
     currentUsername = '';
+    onlineUsers = [];
     renderedMessageIds.clear();
     typingUsers.clear();
     updateTypingIndicator();
     chatMessages.innerHTML = '';
     usersList.innerHTML = '';
     updateUsersCount(0);
+    updateConnectionStatus('disconnected');
+    updateSendButtonState();
 
     chatScreen.classList.remove('active');
     joinScreen.classList.add('active');
@@ -127,7 +135,73 @@ function hideJoinError() {
     joinError.hidden = true;
 }
 
-// --- WebSocket Connection ---
+function resetJoinButton() {
+    joinButton.disabled = false;
+    joinButton.textContent = 'Join Chat';
+}
+
+function disconnectTransport() {
+    if (ws) {
+        ws.close();
+        ws = null;
+    }
+
+    if (pusherClient) {
+        try {
+            if (pusherChannel) {
+                pusherClient.unsubscribe(pusherChannelName);
+            }
+            pusherClient.disconnect();
+        } catch (err) {
+            console.error('Error disconnecting Pusher:', err);
+        }
+        pusherChannel = null;
+        pusherClient = null;
+        pusherSocketId = null;
+    }
+}
+
+// --- Transport Selection ---
+async function fetchTransportConfig() {
+    if (window.location.protocol === 'file:') {
+        return { mode: 'ws' };
+    }
+
+    try {
+        const res = await fetch('/api/config', { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 404) {
+            return { mode: 'ws' };
+        }
+        return data;
+    } catch {
+        return { mode: 'ws' };
+    }
+}
+
+async function connectToChat() {
+    const config = await fetchTransportConfig();
+
+    if (config.mode === 'unconfigured') {
+        showJoinError(
+            config.message ||
+                'Pusher environment variables are missing. Configure PUSHER_APP_ID, PUSHER_KEY, PUSHER_SECRET, and PUSHER_CLUSTER in Vercel.'
+        );
+        resetJoinButton();
+        return;
+    }
+
+    if (config.mode === 'pusher') {
+        transportMode = 'pusher';
+        connectPusher(config);
+        return;
+    }
+
+    transportMode = 'ws';
+    connectWebSocket();
+}
+
+// --- WebSocket Connection (Local Node.js Server) ---
 function getWebSocketUrl() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const host = window.location.protocol === 'file:' ? 'localhost:3000' : window.location.host;
@@ -153,13 +227,16 @@ function connectWebSocket() {
     ws.onopen = () => {
         reconnectAttempts = 0;
         hasShownDisconnectNotice = false;
+        isTransportConnected = true;
         updateConnectionStatus('connected');
         updateSendButtonState();
 
-        ws.send(JSON.stringify({
-            type: 'join',
-            username: currentUsername
-        }));
+        ws.send(
+            JSON.stringify({
+                type: 'join',
+                username: currentUsername
+            })
+        );
     };
 
     ws.onmessage = (event) => {
@@ -179,16 +256,11 @@ function connectWebSocket() {
                 appendSystemMessage(data.message);
                 break;
             case 'message':
-                if (!data.id || !renderedMessageIds.has(data.id)) {
-                    if (data.id) {
-                        renderedMessageIds.add(data.id);
-                    }
-                    const isSender = Boolean(currentClientId && data.senderId === currentClientId);
-                    appendChatMessage(data, isSender);
-                }
+                handleIncomingMessage(data);
                 break;
             case 'users':
-                renderUsersList(data.users || []);
+                onlineUsers = Array.isArray(data.users) ? data.users : [];
+                renderUsersList(onlineUsers);
                 break;
             case 'typing':
                 handleTypingEvent(data);
@@ -203,6 +275,7 @@ function connectWebSocket() {
 
     ws.onclose = () => {
         ws = null;
+        isTransportConnected = false;
         typingUsers.clear();
         updateTypingIndicator();
         updateSendButtonState();
@@ -215,8 +288,7 @@ function connectWebSocket() {
         // If rejected before entering chat screen, stop reconnecting
         if (!isJoined) {
             updateConnectionStatus('disconnected');
-            joinButton.disabled = false;
-            joinButton.textContent = 'Join Chat';
+            resetJoinButton();
             return;
         }
 
@@ -240,6 +312,129 @@ function connectWebSocket() {
     };
 }
 
+// --- Pusher Connection (Vercel Serverless Mode) ---
+function createClientId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID();
+    }
+    return `client-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function connectPusher(config) {
+    if (typeof window.Pusher !== 'function') {
+        showJoinError('Realtime client library failed to load. Please refresh the page.');
+        resetJoinButton();
+        return;
+    }
+
+    disconnectTransport();
+
+    const clientId = createClientId();
+    pusherChannelName = config.channel || 'presence-chat';
+
+    pusherClient = new window.Pusher(config.key, {
+        cluster: config.cluster,
+        channelAuthorization: {
+            endpoint: '/api/pusher-auth',
+            transport: 'ajax',
+            params: {
+                username: currentUsername,
+                clientId
+            }
+        }
+    });
+
+    pusherClient.connection.bind('state_change', ({ current }) => {
+        if (current === 'connected') {
+            pusherSocketId = pusherClient.connection.socket_id;
+            isTransportConnected = true;
+            hasShownDisconnectNotice = false;
+            updateConnectionStatus('connected');
+            updateSendButtonState();
+        } else if (current === 'connecting' || current === 'unavailable') {
+            isTransportConnected = false;
+            updateSendButtonState();
+            if (isJoined && !manualDisconnect) {
+                updateConnectionStatus('reconnecting');
+                if (!hasShownDisconnectNotice) {
+                    appendSystemMessage('Connection lost. Attempting to reconnect...');
+                    hasShownDisconnectNotice = true;
+                }
+            }
+        } else if (current === 'disconnected' || current === 'failed') {
+            isTransportConnected = false;
+            updateConnectionStatus('disconnected');
+            updateSendButtonState();
+        }
+    });
+
+    pusherChannel = pusherClient.subscribe(pusherChannelName);
+
+    pusherChannel.bind('pusher:subscription_succeeded', (members) => {
+        const users = [];
+        members.each((member) => {
+            users.push({
+                id: member.id,
+                username: member.info?.username || 'Anonymous'
+            });
+        });
+        onlineUsers = users;
+
+        handleJoined({
+            clientId,
+            username: currentUsername,
+            history: []
+        });
+        renderUsersList(onlineUsers);
+    });
+
+    pusherChannel.bind('pusher:subscription_error', (err) => {
+        const errorMessage =
+            err?.data?.message ||
+            err?.error ||
+            'Unable to join chat. Check Pusher credentials or username.';
+        handleServerError({ message: errorMessage });
+    });
+
+    pusherChannel.bind('pusher:member_added', (member) => {
+        const username = member.info?.username || 'Someone';
+        if (!onlineUsers.some((u) => u.id === member.id)) {
+            onlineUsers.push({ id: member.id, username });
+        }
+        renderUsersList(onlineUsers);
+        appendSystemMessage(`${username} joined the chat.`);
+    });
+
+    pusherChannel.bind('pusher:member_removed', (member) => {
+        const username = member.info?.username || 'Someone';
+        onlineUsers = onlineUsers.filter((u) => u.id !== member.id);
+        typingUsers.delete(member.id);
+        updateTypingIndicator();
+        renderUsersList(onlineUsers);
+        appendSystemMessage(`${username} left the chat.`);
+    });
+
+    pusherChannel.bind('message', (data) => {
+        handleIncomingMessage(data);
+    });
+
+    pusherChannel.bind('typing', (data) => {
+        handleTypingEvent(data);
+    });
+}
+
+// --- Shared Handlers ---
+function handleIncomingMessage(data) {
+    if (!data || (data.id && renderedMessageIds.has(data.id))) {
+        return;
+    }
+    if (data.id) {
+        renderedMessageIds.add(data.id);
+    }
+    const isSender = Boolean(currentClientId && data.senderId === currentClientId);
+    appendChatMessage(data, isSender);
+}
+
 function handleJoined(data) {
     isJoined = true;
     currentClientId = data.clientId;
@@ -247,8 +442,7 @@ function handleJoined(data) {
     displayUsername.textContent = currentUsername;
 
     hideJoinError();
-    joinButton.disabled = false;
-    joinButton.textContent = 'Join Chat';
+    resetJoinButton();
 
     if (!chatScreen.classList.contains('active')) {
         joinScreen.classList.remove('active');
@@ -259,14 +453,7 @@ function handleJoined(data) {
     // Load recent message history without duplicating existing messages
     if (Array.isArray(data.history)) {
         for (const msg of data.history) {
-            if (msg.id && renderedMessageIds.has(msg.id)) {
-                continue;
-            }
-            if (msg.id) {
-                renderedMessageIds.add(msg.id);
-            }
-            const isSender = Boolean(currentClientId && msg.senderId === currentClientId);
-            appendChatMessage(msg, isSender);
+            handleIncomingMessage(msg);
         }
     }
 
@@ -277,11 +464,9 @@ function handleServerError(data) {
     if (!isJoined) {
         showJoinError(data.message || 'Unable to join chat.');
         manualDisconnect = true;
-        if (ws) {
-            ws.close();
-        }
-        joinButton.disabled = false;
-        joinButton.textContent = 'Join Chat';
+        disconnectTransport();
+        isTransportConnected = false;
+        resetJoinButton();
         return;
     }
 
@@ -289,7 +474,68 @@ function handleServerError(data) {
 }
 
 // --- Sending Messages & Typing ---
-messageForm.addEventListener('submit', (e) => {
+async function sendChatMessage(text) {
+    if (transportMode === 'pusher') {
+        try {
+            const res = await fetch('/api/message', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    clientId: currentClientId,
+                    username: currentUsername,
+                    text,
+                    socketId: pusherSocketId,
+                    onlineUsernames: onlineUsers.map((u) => u.username)
+                })
+            });
+            const result = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                appendSystemMessage(`Notice: ${result.message || 'Failed to send message.'}`);
+                return;
+            }
+            if (result.privateReply) {
+                handleIncomingMessage(result.privateReply);
+            }
+        } catch {
+            appendSystemMessage('Notice: Network error sending message.');
+        }
+        return;
+    }
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+            JSON.stringify({
+                type: 'message',
+                text
+            })
+        );
+    }
+}
+
+function sendTypingEvent(isTyping) {
+    if (transportMode === 'pusher') {
+        if (!isTransportConnected || !currentClientId) {
+            return;
+        }
+        fetch('/api/typing', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                clientId: currentClientId,
+                username: currentUsername,
+                isTyping,
+                socketId: pusherSocketId
+            })
+        }).catch(() => {});
+        return;
+    }
+
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'typing', isTyping }));
+    }
+}
+
+messageForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const text = messageInput.value.trim();
 
@@ -305,29 +551,27 @@ messageForm.addEventListener('submit', (e) => {
         return;
     }
 
-    if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({
-            type: 'message',
-            text
-        }));
-
-        stopTyping();
-        resetMessageInput();
+    if (!isTransportConnected) {
+        return;
     }
+
+    stopTyping();
+    resetMessageInput();
+    await sendChatMessage(text);
 });
 
 messageInput.addEventListener('input', () => {
     updateCharCounter();
     updateSendButtonState();
 
-    if (!ws || ws.readyState !== WebSocket.OPEN || !isJoined) {
+    if (!isTransportConnected || !isJoined) {
         return;
     }
 
     const hasText = messageInput.value.trim().length > 0;
     if (hasText && !isCurrentlyTyping) {
         isCurrentlyTyping = true;
-        ws.send(JSON.stringify({ type: 'typing', isTyping: true }));
+        sendTypingEvent(true);
     }
 
     clearTimeout(typingTimeout);
@@ -344,9 +588,7 @@ function stopTyping() {
     clearTimeout(typingTimeout);
     if (isCurrentlyTyping) {
         isCurrentlyTyping = false;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'typing', isTyping: false }));
-        }
+        sendTypingEvent(false);
     }
 }
 
@@ -364,9 +606,8 @@ function updateCharCounter() {
 }
 
 function updateSendButtonState() {
-    const isConnected = Boolean(ws && ws.readyState === WebSocket.OPEN);
     const hasText = messageInput.value.trim().length > 0;
-    sendButton.disabled = !(isConnected && hasText);
+    sendButton.disabled = !(isTransportConnected && hasText);
 }
 
 // --- UI Rendering Helpers ---

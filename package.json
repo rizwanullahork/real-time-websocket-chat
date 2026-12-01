@@ -20,6 +20,7 @@
   "type": "commonjs",
   "dependencies": {
     "express": "^5.2.1",
+    "pusher": "^5.3.4",
     "ws": "^8.20.0"
   }
 }

@@ -1,16 +1,20 @@
-const crypto = require('crypto');
 const http = require('http');
 const path = require('path');
 const express = require('express');
 const { WebSocket, WebSocketServer } = require('ws');
-
-const MAX_USERNAME_LENGTH = 24;
-const MAX_MESSAGE_LENGTH = 1000;
-const MAX_HISTORY = 50;
-const HEARTBEAT_INTERVAL_MS = 30000;
-const BOT_ID = 'server-bot';
-const BOT_NAME = 'ServerBot 🤖';
-const RESERVED_USERNAMES = new Set(['serverbot', 'serverbot 🤖', 'system', 'admin']);
+const {
+    MAX_USERNAME_LENGTH,
+    MAX_MESSAGE_LENGTH,
+    MAX_HISTORY,
+    HEARTBEAT_INTERVAL_MS,
+    validateUsername,
+    validateMessageText,
+    createChatMessage,
+    createBotMessage,
+    resolveBotCommand,
+    shouldBotAutoReply,
+    buildBotResponse
+} = require('./lib/chat-core');
 
 /**
  * Creates and configures the Express + WebSocket chat server.
@@ -27,10 +31,16 @@ function createChatServer(options = {}) {
     const publicDir = path.join(__dirname, 'public');
     app.use(express.static(publicDir));
 
+    // Client transport configuration (local Node server uses native WebSockets)
+    app.get('/api/config', (_req, res) => {
+        res.json({ mode: 'ws' });
+    });
+
     // Health check endpoint for deployments and monitoring
     app.get('/health', (_req, res) => {
         res.json({
             status: 'ok',
+            mode: 'ws',
             onlineUsers: clients.size,
             uptimeSeconds: Math.floor(process.uptime())
         });
@@ -78,18 +88,10 @@ function createChatServer(options = {}) {
         }
     }
 
-    function scheduleBotReply(targetWs, username, text, privateOnly = false) {
+    function scheduleBotReply(targetWs, text, privateOnly = false) {
         const timer = setTimeout(() => {
             activeTimers.delete(timer);
-            const botMsg = {
-                id: crypto.randomUUID(),
-                type: 'message',
-                senderId: BOT_ID,
-                username: BOT_NAME,
-                text,
-                timestamp: new Date().toISOString(),
-                isBot: true
-            };
+            const botMsg = createBotMessage(text);
 
             if (privateOnly) {
                 sendTo(targetWs, botMsg);
@@ -100,51 +102,6 @@ function createChatServer(options = {}) {
         }, botDelayMs);
 
         activeTimers.add(timer);
-    }
-
-    function handleBotCommand(ws, client, rawText) {
-        const lower = rawText.toLowerCase();
-
-        if (lower === '/help') {
-            scheduleBotReply(
-                ws,
-                client.username,
-                'Commands: /help (show commands), /users (list online users), /time (server UTC time), or mention @bot in a message to chat with me.',
-                true
-            );
-            return true;
-        }
-
-        if (lower === '/users') {
-            const names = Array.from(clients.values()).map((c) => c.username);
-            scheduleBotReply(
-                ws,
-                client.username,
-                `Online (${names.length}): ${names.join(', ')}`,
-                true
-            );
-            return true;
-        }
-
-        if (lower === '/time') {
-            scheduleBotReply(
-                ws,
-                client.username,
-                `Current server time (UTC): ${new Date().toUTCString()}`,
-                true
-            );
-            return true;
-        }
-
-        return false;
-    }
-
-    function buildBotResponse(username, text) {
-        const cleaned = text.replace(/@bot\b/gi, '').trim();
-        if (!cleaned) {
-            return `Hi ${username}! How can I help? Try /help for commands.`;
-        }
-        return `Hi ${username}, I received: "${cleaned}"`;
     }
 
     wss.on('connection', (ws) => {
@@ -176,40 +133,20 @@ function createChatServer(options = {}) {
                     return;
                 }
 
-                const username = typeof data.username === 'string' ? data.username.trim() : '';
-                if (!username || username.length > MAX_USERNAME_LENGTH) {
+                const activeUsernames = Array.from(clients.values(), (c) => c.username);
+                const usernameCheck = validateUsername(data.username, activeUsernames);
+                if (!usernameCheck.ok) {
                     sendTo(ws, {
                         type: 'error',
-                        code: 'INVALID_USERNAME',
-                        message: `Username must be between 1 and ${MAX_USERNAME_LENGTH} characters.`
-                    });
-                    return;
-                }
-
-                if (RESERVED_USERNAMES.has(username.toLowerCase())) {
-                    sendTo(ws, {
-                        type: 'error',
-                        code: 'RESERVED_USERNAME',
-                        message: 'That username is reserved. Please choose another.'
-                    });
-                    return;
-                }
-
-                const isTaken = Array.from(clients.values()).some(
-                    (c) => c.username.toLowerCase() === username.toLowerCase()
-                );
-                if (isTaken) {
-                    sendTo(ws, {
-                        type: 'error',
-                        code: 'USERNAME_TAKEN',
-                        message: `"${username}" is already in the chat. Please pick another name.`
+                        code: usernameCheck.code,
+                        message: usernameCheck.message
                     });
                     return;
                 }
 
                 const clientInfo = {
-                    id: crypto.randomUUID(),
-                    username,
+                    id: require('crypto').randomUUID(),
+                    username: usernameCheck.username,
                     joinedAt: new Date().toISOString()
                 };
                 clients.set(ws, clientInfo);
@@ -256,12 +193,12 @@ function createChatServer(options = {}) {
             }
 
             if (data.type === 'message') {
-                const text = typeof data.text === 'string' ? data.text.trim() : '';
-                if (!text || text.length > MAX_MESSAGE_LENGTH) {
+                const textCheck = validateMessageText(data.text);
+                if (!textCheck.ok) {
                     sendTo(ws, {
                         type: 'error',
-                        code: 'INVALID_MESSAGE',
-                        message: `Message must be between 1 and ${MAX_MESSAGE_LENGTH} characters.`
+                        code: textCheck.code,
+                        message: textCheck.message
                     });
                     return;
                 }
@@ -278,26 +215,22 @@ function createChatServer(options = {}) {
                 );
 
                 // Handle local bot slash commands without broadcasting command clutter
-                if (text.startsWith('/') && handleBotCommand(ws, client, text)) {
-                    return;
+                if (textCheck.text.startsWith('/')) {
+                    const onlineNames = Array.from(clients.values(), (c) => c.username);
+                    const commandReply = resolveBotCommand(textCheck.text, onlineNames);
+                    if (commandReply) {
+                        scheduleBotReply(ws, commandReply.text, commandReply.privateOnly);
+                        return;
+                    }
                 }
 
-                const chatMessage = {
-                    id: crypto.randomUUID(),
-                    type: 'message',
-                    senderId: client.id,
-                    username: client.username,
-                    text,
-                    timestamp: new Date().toISOString()
-                };
-
+                const chatMessage = createChatMessage(client.id, client.username, textCheck.text);
                 addHistoryMessage(chatMessage);
                 broadcast(chatMessage);
 
                 // ServerBot replies when explicitly mentioned (@bot) or when testing solo
-                const mentionsBot = /@bot\b/i.test(text);
-                if (mentionsBot || clients.size === 1) {
-                    scheduleBotReply(ws, client.username, buildBotResponse(client.username, text), false);
+                if (shouldBotAutoReply(textCheck.text, clients.size)) {
+                    scheduleBotReply(ws, buildBotResponse(client.username, textCheck.text), false);
                 }
             }
         });
